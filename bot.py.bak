@@ -1,0 +1,770 @@
+﻿# -*- coding: utf-8 -*-
+"""
+Разместить объявление | Работа Беларусь
+Владелец: Алексей (ID 702060967)
+"""
+import asyncio
+import logging
+import sqlite3
+from datetime import datetime, timedelta
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (CallbackQuery, InlineKeyboardButton,
+                           InlineKeyboardMarkup, Message)
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+# ============================ НАСТРОЙКИ ============================
+BOT_TOKEN = "9018905830:AAEL7N294avY0W9NoClzPYpPOPtf2bmj6R0"
+ADMIN_ID = 702060967
+GROUP_ID = -1002645710826
+GROUP_URL = "https://t.me/jobsminskbelaruschat"
+DB_PATH = "jobs_pro.db"
+CARD_NUMBER = "9112380124169477"
+CARD_BANK = "Беларусбанк"
+
+PRICE_POST = 15
+PRICE_PIN = {24: 25, 72: 55, 168: 110}
+PRICE_TURBO = 70
+
+FREE_COOLDOWN_HOURS = 6
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("bot")
+
+# ============================ БАЗА ============================
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    with db() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS users(
+            user_id INTEGER PRIMARY KEY,
+            name TEXT,
+            consents INTEGER DEFAULT 0,
+            free_left INTEGER DEFAULT 1,
+            banned INTEGER DEFAULT 0,
+            consent_msg_id INTEGER,
+            next_free_at TEXT,
+            created_at TEXT)""")
+
+        try:
+            conn.execute("ALTER TABLE users ADD COLUMN next_free_at TEXT")
+        except sqlite3.OperationalError:
+            pass
+
+        conn.execute(
+            "UPDATE users SET next_free_at=? "
+            "WHERE next_free_at IS NULL AND free_left=0",
+            ((datetime.now() - timedelta(seconds=1)).isoformat(),))
+
+        conn.execute("""CREATE TABLE IF NOT EXISTS ads(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            text TEXT,
+            status TEXT DEFAULT 'new',
+            published_msg_id INTEGER,
+            tariff TEXT,
+            autopost INTEGER DEFAULT 0,
+            raises_left INTEGER DEFAULT 0,
+            next_raise TEXT,
+            created_at TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS payments(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            ad_id INTEGER,
+            tariff TEXT,
+            amount REAL,
+            status TEXT DEFAULT 'wait',
+            check_file_id TEXT,
+            created_at TEXT)""")
+
+def get_user(conn, uid):
+    conn.execute("INSERT OR IGNORE INTO users(user_id, created_at) VALUES(?,?)",
+                 (uid, datetime.now().isoformat()))
+    return conn.execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone()
+
+def set_consent_msg(conn, uid, msg_id):
+    conn.execute("UPDATE users SET consent_msg_id=? WHERE user_id=?", (msg_id, uid))
+    conn.commit()
+
+def can_post_free(conn, uid):
+    u = get_user(conn, uid)
+    try:
+        nf = u["next_free_at"]
+    except (IndexError, KeyError):
+        return True
+    if not nf:
+        return True
+    try:
+        return datetime.now() >= datetime.fromisoformat(nf)
+    except Exception:
+        return True
+
+def consume_free(conn, uid):
+    nxt = (datetime.now() + timedelta(hours=FREE_COOLDOWN_HOURS)).isoformat()
+    conn.execute("UPDATE users SET next_free_at=? WHERE user_id=?", (nxt, uid))
+    conn.commit()
+
+def free_status_text(u):
+    try:
+        nf = u["next_free_at"]
+    except (IndexError, KeyError):
+        return "🆓 Бесплатное размещение доступно."
+    if not nf:
+        return "🆓 Бесплатное размещение доступно."
+    try:
+        nf_dt = datetime.fromisoformat(nf)
+    except Exception:
+        return "🆓 Бесплатное размещение доступно."
+    now = datetime.now()
+    if nf_dt <= now:
+        return "🆓 Бесплатное размещение доступно."
+    total = int((nf_dt - now).total_seconds())
+    h, rem = divmod(total, 3600)
+    m = rem // 60
+    return f"⏳ Следующее бесплатное размещение через {h} ч {m} мин."
+
+def user_has_active_payment(conn, uid):
+    now = datetime.now()
+    rows = conn.execute(
+        "SELECT tariff, created_at FROM payments "
+        "WHERE user_id=? AND status='paid' ORDER BY id DESC",
+        (uid,)).fetchall()
+    for r in rows:
+        tariff = r["tariff"] or ""
+        try:
+            created = datetime.fromisoformat(r["created_at"])
+        except Exception:
+            continue
+        window = {
+            "post": timedelta(hours=24),
+            "free": timedelta(hours=24),
+            "pin24": timedelta(hours=24),
+            "pin72": timedelta(hours=72),
+            "pin168": timedelta(hours=168),
+            "turbo": timedelta(hours=48),
+        }.get(tariff, timedelta(hours=24))
+        if now - created <= window:
+            return True
+    return False
+
+# ============================ КЛАВИАТУРЫ ============================
+def consents_kb(c):
+    marks = ["✅" if c & (1 << i) else "▫️" for i in range(3)]
+    titles = ["Правила чата", "Условия использования бота", "Обработку данных"]
+    rows = [[InlineKeyboardButton(text=f"{marks[i]} {titles[i]}",
+                                  callback_data=f"cons:{i}")]
+            for i in range(3)]
+    rows.append([InlineKeyboardButton(text="▶️ Продолжить", callback_data="cons:go")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def sub_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔗 Перейти в чат", url=GROUP_URL)],
+        [InlineKeyboardButton(text="Я подписался ✅", callback_data="sub:check")]])
+
+def main_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📢 Опубликовать объявление", callback_data="menu:publish")],
+        [InlineKeyboardButton(text="💰 Тарифы", callback_data="menu:prices")],
+        [InlineKeyboardButton(text="ℹ️ Как это работает", callback_data="menu:info")]])
+
+def type_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💼 Вакансия", callback_data="type:vacancy")],
+        [InlineKeyboardButton(text="🙋 Резюме", callback_data="type:resume")]])
+
+def tariffs_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"📢 Публикация вакансии — {PRICE_POST} BYN", callback_data="tar:post")],
+        [InlineKeyboardButton(text=f"📌 Закреп 24 ч — {PRICE_PIN[24]} BYN", callback_data="tar:pin24")],
+        [InlineKeyboardButton(text=f"📌 Закреп 3 дня — {PRICE_PIN[72]} BYN", callback_data="tar:pin72")],
+        [InlineKeyboardButton(text=f"📌 Закреп неделя — {PRICE_PIN[168]} BYN", callback_data="tar:pin168")],
+        [InlineKeyboardButton(text=f"🔥 Пакет «Турбо» — {PRICE_TURBO} BYN", callback_data="tar:turbo")]])
+
+def pay_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💳 Я оплатил — прислать чек", callback_data="pay:send")]])
+
+def claim_kb(pay_id):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"cl:ok:{pay_id}"),
+         InlineKeyboardButton(text="❌ Отклонить", callback_data=f"cl:no:{pay_id}")]])
+
+def free_claim_kb(ad_id):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Опубликовать", callback_data=f"fc:ok:{ad_id}"),
+         InlineKeyboardButton(text="❌ Отклонить", callback_data=f"fc:no:{ad_id}")]])
+
+def admin_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📣 Рассылка", callback_data="adm:bcast")],
+        [InlineKeyboardButton(text="📢 Пост в чат", callback_data="adm:post")],
+        [InlineKeyboardButton(text="📊 Статистика", callback_data="adm:stats")]])
+
+# ============================ ХЕЛПЕРЫ ============================
+async def safe_edit(msg, text=None, reply_markup=None):
+    try:
+        if text is not None:
+            await msg.edit_text(text, reply_markup=reply_markup)
+        else:
+            await msg.edit_reply_markup(reply_markup=reply_markup)
+    except Exception:
+        pass
+
+async def safe_delete(chat_id, msg_id):
+    try:
+        await bot.delete_message(chat_id, msg_id)
+    except Exception:
+        pass
+
+def post_link(msg_id):
+    gid = str(GROUP_ID).replace("-100", "")
+    return f"https://t.me/c/{gid}/{msg_id}"
+
+def ad_footer():
+    return f"\n\n—\n💬 Чат: {GROUP_URL}\n🤖 Разместить объявление: @jobsminsk_post_bot"
+
+# ============================ FSM ============================
+class St(StatesGroup):
+    ad_text = State()
+    admin_bcast = State()
+    admin_post = State()
+    pay_check = State()
+
+dp = Dispatcher(storage=MemoryStorage())
+scheduler = AsyncIOScheduler()
+
+# ============================ ВХОД ============================
+async def send_consents(bot, uid, name):
+    conn = db()
+    c = get_user(conn, uid)["consents"]
+    m = await bot.send_message(uid, f"👋 {name}, добро пожаловать!\n\n"
+                                    "Для работы нужно принять три условия — нажмите на каждый пункт:",
+                               reply_markup=consents_kb(c))
+    set_consent_msg(conn, uid, m.message_id)
+    conn.close()
+
+async def send_subscribe(bot, uid):
+    await bot.send_message(
+        uid, "🔒 Для доступа к боту подпишитесь на наш чат и нажмите «Я подписался ✅».",
+        reply_markup=sub_kb())
+
+async def send_menu(bot, uid, name):
+    conn = db()
+    u = get_user(conn, uid)
+    conn.close()
+    await bot.send_message(
+        uid,
+        f"✅ Готово, {name}! Рады видеть вас.\n\n"
+        f"📢 Одно бесплатное размещение — раз в {FREE_COOLDOWN_HOURS} часов.\n"
+        f"{free_status_text(u)}",
+        reply_markup=main_kb())
+
+async def check_sub(bot, uid):
+    try:
+        member = await bot.get_chat_member(GROUP_ID, uid)
+        status = member.status
+        log.info(f"[DEBUG SUB] User {uid} status: {status}")
+        return status in ("member", "administrator", "creator", "restricted")
+    except Exception as e:
+        log.info(f"[ERROR SUB] {uid}: {e}")
+        return False
+
+async def enter(bot, uid, name):
+    conn = db()
+    u = get_user(conn, uid)
+    if u["banned"]:
+        conn.close()
+        return await bot.send_message(uid, "⛔ Доступ закрыт.")
+    if not u["consents"]:
+        conn.close()
+        if u["consent_msg_id"]:
+            await safe_delete(uid, u["consent_msg_id"])
+        return await send_consents(bot, uid, name)
+    conn.close()
+    ok = await check_sub(bot, uid)
+    if not ok:
+        return await send_subscribe(bot, uid)
+    await send_menu(bot, uid, name)
+
+@dp.message(CommandStart())
+async def cmd_start(m: Message, state: FSMContext):
+    log.info(f"[START] {m.from_user.id} {m.from_user.full_name}")
+    await state.clear()
+    await enter(bot, m.from_user.id, m.from_user.full_name)
+
+# ============================ СОГЛАСИЯ ============================
+@dp.callback_query(F.data.startswith("cons:"))
+async def cb_consent(c: CallbackQuery):
+    act = c.data.split(":")[1]
+    conn = db()
+    uid = c.from_user.id
+    u = get_user(conn, uid)
+    cur = u["consents"]
+    if act == "go":
+        conn.close()
+        if cur != 7:
+            return await c.answer("Сначала отметьте все три пункта ✅", show_alert=True)
+        await safe_delete(uid, u["consent_msg_id"])
+        conn = db()
+        conn.execute("UPDATE users SET consent_msg_id=NULL WHERE user_id=?", (uid,))
+        conn.commit()
+        conn.close()
+        ok = await check_sub(bot, uid)
+        if ok:
+            return await send_menu(bot, uid, c.from_user.full_name)
+        return await send_subscribe(bot, uid)
+    bit = 1 << int(act)
+    new = cur ^ bit
+    conn.execute("UPDATE users SET consents=? WHERE user_id=?", (new, uid))
+    conn.commit()
+    conn.close()
+    await c.answer()
+    await safe_edit(c.message, reply_markup=consents_kb(new))
+
+@dp.callback_query(F.data == "sub:check")
+async def cb_sub(c: CallbackQuery):
+    ok = await check_sub(bot, c.from_user.id)
+    if ok:
+        await safe_delete(c.from_user.id, c.message.message_id)
+        return await send_menu(bot, c.from_user.id, c.from_user.full_name)
+    await c.answer("Не вижу подписки — подпишитесь на чат и повторите.", show_alert=True)
+
+# ============================ ПУБЛИКАЦИЯ ============================
+@dp.callback_query(F.data == "menu:publish")
+async def cb_publish(c: CallbackQuery, state: FSMContext):
+    await state.set_state(St.ad_text)
+    await safe_edit(c.message,
+        "📝 Отправьте мне текст объявления одним сообщением.\n\n"
+        "Совет: укажите должность, график, зарплату и контакты.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="◀️ Отмена", callback_data="menu:back")]]))
+    await c.answer()
+
+@dp.callback_query(F.data == "menu:back")
+async def cb_back(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await safe_edit(c.message, "👋 Главное меню.", reply_markup=main_kb())
+    await c.answer()
+
+@dp.message(St.ad_text, F.text)
+async def msg_ad_text(m: Message, state: FSMContext):
+    await state.update_data(text=m.text)
+    await state.set_state(None)
+    await m.answer("Что публикуем?", reply_markup=type_kb())
+
+@dp.callback_query(F.data.startswith("type:"))
+async def cb_type(c: CallbackQuery, state: FSMContext):
+    kind = c.data.split(":")[1]
+    data = await state.get_data()
+    text = data.get("text", "")
+    conn = db()
+    uid = c.from_user.id
+
+    if kind == "resume":
+        conn.close()
+        msg_id = await publish_ad(uid, text, "resume_free")
+        await safe_edit(c.message, f"✅ Резюме опубликовано бесплатно!\nОткрыть пост: {post_link(msg_id)}")
+        return await c.answer()
+
+    if can_post_free(conn, uid):
+        pending = conn.execute(
+            "SELECT COUNT(*) c FROM ads WHERE user_id=? AND status='new'",
+            (uid,)).fetchone()["c"]
+        if pending > 0:
+            conn.close()
+            await safe_edit(c.message,
+                            "⏳ У вас уже есть объявление на модерации. Дождитесь решения владельца.")
+            return await c.answer()
+
+        cur = conn.execute(
+            "INSERT INTO ads(user_id, text, status, tariff, created_at) "
+            "VALUES(?,?,'new','free',?)",
+            (uid, text, datetime.now().isoformat()))
+        ad_id = cur.lastrowid
+        conn.commit()
+        conn.close()
+
+        await safe_edit(c.message,
+                        "📤 Объявление отправлено на модерацию. "
+                        "Обычно проверка занимает до 10 минут.")
+        try:
+            await bot.send_message(
+                ADMIN_ID,
+                f"🆓 Заявка на бесплатную публикацию #{ad_id}\n"
+                f"От: {c.from_user.full_name} "
+                f"(@{c.from_user.username or '—'}, id {uid})\n\n"
+                f"{text}",
+                reply_markup=free_claim_kb(ad_id))
+        except Exception as e:
+            log.error(f"[ERROR FREE CLAIM] {e}")
+        return await c.answer()
+
+    conn.close()
+    await safe_edit(c.message,
+                    f"Бесплатное размещение уже использовано.\n"
+                    f"Следующее будет доступно через {FREE_COOLDOWN_HOURS} ч "
+                    f"после предыдущего.\nВыберите тариф:",
+                    reply_markup=tariffs_kb())
+    await c.answer()
+
+@dp.callback_query(F.data == "menu:prices")
+async def cb_prices(c: CallbackQuery):
+    await safe_edit(c.message, tariffs_text(), reply_markup=tariffs_kb())
+    await c.answer()
+
+@dp.callback_query(F.data == "menu:info")
+async def cb_info(c: CallbackQuery):
+    await safe_edit(c.message,
+                    f"ℹ️ Одно размещение бесплатно — раз в {FREE_COOLDOWN_HOURS} часов.\n"
+                    "Дальше публикация и закреп — платные.\n"
+                    "Оплата: карта Беларусбанк, после оплаты пришлите скриншот чека — "
+                    "владелец подтвердит вручную. Всё общение — только через бота.",
+                    reply_markup=main_kb())
+    await c.answer()
+
+def tariffs_text():
+    return (f"💰 Тарифы:\n\n"
+            f"📢 Публикация вакансии — {PRICE_POST} BYN\n"
+            f"📌 Закреп 24 ч — {PRICE_PIN[24]} BYN\n"
+            f"📌 Закреп 3 дня — {PRICE_PIN[72]} BYN\n"
+            f"📌 Закреп неделя — {PRICE_PIN[168]} BYN\n"
+            f"🔥 Пакет «Турбо»: пост + закреп 48 ч + поднятие через сутки — {PRICE_TURBO} BYN")
+
+# ============================ ОПЛАТА ============================
+@dp.callback_query(F.data.startswith("tar:"))
+async def cb_tariff(c: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    text = data.get("text", "")
+    tariff = c.data.split(":")[1]
+    conn = db()
+    cur = conn.execute(
+        "INSERT INTO ads(user_id, text, tariff, created_at) VALUES(?,?,?,?)",
+        (c.from_user.id, text, tariff, datetime.now().isoformat()))
+    ad = cur.lastrowid
+    conn.commit()
+    conn.close()
+    await state.update_data(ad_id=ad)
+    await state.set_state(St.pay_check)
+    await safe_edit(c.message,
+                    f"💳 Оплата тарифа «{tariff}»\n\n"
+                    f"Переведите сумму на карту:\n"
+                    f"<code>{CARD_NUMBER}</code> ({CARD_BANK})\n\n"
+                    "После перевода пришлите сюда скриншот чека.",
+                    reply_markup=pay_kb())
+    await c.answer()
+
+@dp.callback_query(F.data == "pay:send")
+async def cb_pay_send(c: CallbackQuery):
+    await c.answer("Пришлите фото чека следующим сообщением 📎")
+
+@dp.message(St.pay_check, F.photo)
+async def msg_pay_check(m: Message, state: FSMContext):
+    data = await state.get_data()
+    ad_id = data.get("ad_id")
+    conn = db()
+    cur = conn.execute(
+        "INSERT INTO payments(user_id, ad_id, tariff, amount, status, check_file_id, created_at) "
+        "VALUES(?,?,?,?,?,?,?)",
+        (m.from_user.id, ad_id, None, None, "wait", m.photo[-1].file_id,
+         datetime.now().isoformat()))
+    pay_id = cur.lastrowid
+    ad = conn.execute("SELECT tariff FROM ads WHERE id=?", (ad_id,)).fetchone()
+    tariff_name = ad["tariff"] if ad else "unknown"
+    conn.execute("UPDATE payments SET tariff=? WHERE id=?", (tariff_name, pay_id))
+    conn.commit()
+    conn.close()
+    await state.set_state(None)
+    await m.answer("✅ Чек принят! Ожидайте подтверждения (обычно 2–5 минут).")
+    try:
+        await bot.send_photo(
+            ADMIN_ID, m.photo[-1].file_id,
+            caption=f"🧾 Заявка на оплату #{pay_id}\n"
+                    f"От: {m.from_user.full_name} (@{m.from_user.username or '—'})\n"
+                    f"Тариф: {tariff_name}\n\n"
+                    "Проверьте чек и подтвердите.",
+            reply_markup=claim_kb(pay_id))
+    except Exception as e:
+        log.error(f"[ERROR CLAIM] Заявка #{pay_id} не доставлена: {e}")
+
+@dp.message(St.pay_check)
+async def msg_pay_check_other(m: Message):
+    await m.answer("Пришлите именно фото чека 📎 (или /start, чтобы отменить)")
+
+# ============================ РЕШЕНИЯ ВЛАДЕЛЬЦА ============================
+@dp.callback_query(F.data.startswith("cl:"))
+async def cb_claim(c: CallbackQuery):
+    if c.from_user.id != ADMIN_ID:
+        return await c.answer("Только для владельца.", show_alert=True)
+    act, pay_id = c.data.split(":")[1], int(c.data.split(":")[2])
+    conn = db()
+    p = conn.execute("SELECT * FROM payments WHERE id=?", (pay_id,)).fetchone()
+    if not p or p["status"] != "wait":
+        conn.close()
+        return await c.answer("Заявка уже обработана.", show_alert=True)
+    if act == "no":
+        conn.execute("UPDATE payments SET status='rejected' WHERE id=?", (pay_id,))
+        conn.commit()
+        conn.close()
+        await safe_edit(c.message, c.message.html_text + "\n\n❌ Отклонено.")
+        await c.answer("Отклонено.")
+        try:
+            await bot.send_message(
+                p["user_id"],
+                "❌ Оплата не подтверждена.\n"
+                "Проверьте сумму перевода и попробуйте снова — отправьте /start, "
+                "чтобы вернуться в меню.")
+        except Exception:
+            pass
+        return
+    conn.execute("UPDATE payments SET status='paid' WHERE id=?", (pay_id,))
+    conn.commit()
+    conn.close()
+    await apply_service(c.bot, p["user_id"], p["ad_id"], p["tariff"])
+    await safe_edit(c.message, c.message.html_text + "\n\n✅ Подтверждено.")
+    await c.answer("Подтверждено!")
+
+@dp.callback_query(F.data.startswith("fc:"))
+async def cb_free_claim(c: CallbackQuery):
+    if c.from_user.id != ADMIN_ID:
+        return await c.answer("Только для владельца.", show_alert=True)
+    parts = c.data.split(":")
+    act, ad_id = parts[1], int(parts[2])
+    conn = db()
+    ad = conn.execute("SELECT * FROM ads WHERE id=?", (ad_id,)).fetchone()
+    if not ad or ad["status"] != "new":
+        conn.close()
+        return await c.answer("Заявка уже обработана.", show_alert=True)
+
+    if act == "no":
+        conn.execute("UPDATE ads SET status='rejected' WHERE id=?", (ad_id,))
+        conn.commit()
+        conn.close()
+        await safe_edit(c.message, c.message.html_text + "\n\n❌ Отклонено.")
+        await c.answer("Отклонено.")
+        try:
+            await bot.send_message(
+                ad["user_id"],
+                "❌ Ваше объявление отклонено модератором.\n"
+                "Отправьте /start, чтобы попробовать снова.")
+        except Exception:
+            pass
+        return
+
+    consume_free(conn, ad["user_id"])
+    conn.close()
+
+    msg_id = await publish_ad(ad["user_id"], ad["text"], "free", ad_id=ad_id)
+    await safe_edit(c.message, c.message.html_text + "\n\n✅ Опубликовано.")
+    await c.answer("Опубликовано!")
+    try:
+        await bot.send_message(
+            ad["user_id"],
+            f"✅ Ваше объявление опубликовано!\nОткрыть пост: {post_link(msg_id)}")
+    except Exception:
+        pass
+
+async def publish_ad(uid, text, tariff, ad_id=None):
+    m = await bot.send_message(GROUP_ID, text + ad_footer())
+    conn = db()
+    if ad_id:
+        conn.execute(
+            "UPDATE ads SET status='published', published_msg_id=?, tariff=? WHERE id=?",
+            (m.message_id, tariff, ad_id))
+    else:
+        conn.execute(
+            "INSERT INTO ads(user_id, text, status, published_msg_id, tariff, created_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (uid, text, "published", m.message_id, tariff, datetime.now().isoformat()))
+    conn.commit()
+    conn.close()
+    await notify_owner(bot, f"📤 Опубликовано в группе\nТариф: {tariff}\nПост: {post_link(m.message_id)}")
+    return m.message_id
+
+async def apply_service(b, uid, ad_id, tariff):
+    conn = db()
+    ad = conn.execute("SELECT * FROM ads WHERE id=?", (ad_id,)).fetchone()
+    if ad is None:
+        conn.close()
+        await notify_owner(b, f"⚠️ Заявка без объявления (ad_id={ad_id}).")
+        return
+    msg_id = ad["published_msg_id"]
+    if msg_id is None:
+        msg_id = await publish_ad(uid, ad["text"], tariff, ad_id=ad_id)
+        conn = db()
+    pin_hours = {"pin24": 24, "pin72": 72, "pin168": 168, "turbo": 48}.get(tariff)
+    if pin_hours and msg_id:
+        try:
+            await bot.pin_chat_message(GROUP_ID, msg_id)
+            scheduler.add_job(unpin_job, "date",
+                              run_date=datetime.now() + timedelta(hours=pin_hours),
+                              args=[msg_id])
+        except Exception as e:
+            log.info(f"[ERROR PIN] {e}")
+    if tariff == "turbo":
+        conn.execute("UPDATE ads SET autopost=1, raises_left=1, next_raise=? WHERE id=?",
+                     ((datetime.now() + timedelta(hours=24)).isoformat(), ad_id))
+    conn.commit()
+    conn.close()
+    await b.send_message(uid, "✅ Оплата подтверждена! Услуга активирована.")
+
+async def unpin_job(msg_id):
+    try:
+        await bot.unpin_chat_message(GROUP_ID, message_id=msg_id)
+    except Exception as e:
+        log.info(f"[ERROR UNPIN] {e}")
+
+async def notify_owner(b, text):
+    try:
+        await b.send_message(ADMIN_ID, text)
+    except Exception as e:
+        log.error(f"[ERROR CLAIM] Не доставлено владельцу: {e}")
+
+# ============================ АВТОПОСТ ============================
+async def autopost_tick():
+    try:
+        conn = db()
+        now = datetime.now().isoformat()
+        rows = conn.execute(
+            "SELECT * FROM ads WHERE autopost=1 AND raises_left>0 AND next_raise<=?",
+            (now,)).fetchall()
+        for ad in rows:
+            try:
+                m = await bot.send_message(GROUP_ID, ad["text"] + ad_footer())
+                conn.execute("UPDATE ads SET raises_left=raises_left-1, next_raise=?, "
+                             "published_msg_id=? WHERE id=?",
+                             ((datetime.now() + timedelta(hours=24)).isoformat(),
+                              m.message_id, ad["id"]))
+                conn.commit()
+                await notify_owner(bot, f"🔁 Поднятие поста #{ad['id']}: {post_link(m.message_id)}")
+            except Exception as e:
+                log.error(f"[ERROR AUTOPOST] {e}")
+        conn.close()
+    except Exception as e:
+        log.error(f"[ERROR AUTOPOST] tick: {e}")
+
+# ============================ МОДЕРАЦИЯ ГРУППЫ ============================
+VACANCY_WORDS = ("вакансия", "требуется", "ищем сотрудника", "нужен работник",
+                 "требуются", "search job", "найм")
+RESUME_WORDS = ("ищу работу", "резюме", "ищу подработку", "рассмотрю предложения")
+
+@dp.message(F.chat.type.in_({"group", "supergroup"}), F.text)
+async def group_moderation(m: Message):
+    if m.from_user.id == ADMIN_ID or m.from_user.is_bot:
+        return
+    try:
+        member = await bot.get_chat_member(GROUP_ID, m.from_user.id)
+        if member.status in ("administrator", "creator"):
+            return
+    except Exception:
+        pass
+    text = (m.text or "").lower()
+    is_resume = any(w in text for w in RESUME_WORDS)
+    is_vacancy = any(w in text for w in VACANCY_WORDS)
+    if not is_vacancy:
+        return
+
+    conn = db()
+    if can_post_free(conn, m.from_user.id):
+        consume_free(conn, m.from_user.id)
+        conn.close()
+        warn = await m.answer(
+            f"{m.from_user.first_name}, размещение бесплатно ✅\n"
+            f"Следующее — через {FREE_COOLDOWN_HOURS} ч или через бота @jobsminsk_post_bot.")
+        scheduler.add_job(warn.delete, "date",
+                          run_date=datetime.now() + timedelta(minutes=2))
+        return
+    paid = user_has_active_payment(conn, m.from_user.id)
+    conn.close()
+    if paid:
+        return
+    await safe_delete(m.chat.id, m.message_id)
+    warn = await m.answer(
+        f"{m.from_user.first_name}, бесплатное размещение уже использовано.\n"
+        f"Следующее — через {FREE_COOLDOWN_HOURS} ч или через бота после оплаты: "
+        "/start в @jobsminsk_post_bot.")
+    scheduler.add_job(warn.delete, "date",
+                      run_date=datetime.now() + timedelta(minutes=3))
+
+# ============================ АДМИНКА ============================
+@dp.message(Command("admin"))
+async def cmd_admin(m: Message):
+    if m.from_user.id != ADMIN_ID:
+        return
+    await m.answer("⚙️ Админ-панель:", reply_markup=admin_kb())
+
+@dp.callback_query(F.data == "adm:stats")
+async def cb_stats(c: CallbackQuery):
+    conn = db()
+    users = conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
+    ads = conn.execute("SELECT COUNT(*) c FROM ads").fetchone()["c"]
+    paid = conn.execute("SELECT COUNT(*) c FROM payments WHERE status='paid'").fetchone()["c"]
+    pending = conn.execute("SELECT COUNT(*) c FROM ads WHERE status='new'").fetchone()["c"]
+    conn.close()
+    await safe_edit(c.message,
+                    f"📊 Пользователей: {users}\n"
+                    f"Объявлений: {ads}\n"
+                    f"Оплаченных счетов: {paid}\n"
+                    f"На модерации: {pending}",
+                    reply_markup=admin_kb())
+    await c.answer()
+
+@dp.callback_query(F.data == "adm:bcast")
+async def cb_bcast(c: CallbackQuery, state: FSMContext):
+    await state.set_state(St.admin_bcast)
+    await safe_edit(c.message, "📣 Отправьте текст рассылки (или /start для отмены).")
+    await c.answer()
+
+@dp.callback_query(F.data == "adm:post")
+async def cb_apost(c: CallbackQuery, state: FSMContext):
+    await state.set_state(St.admin_post)
+    await safe_edit(c.message, "📢 Отправьте текст поста — опубликую в чате.")
+    await c.answer()
+
+@dp.message(St.admin_bcast, F.text)
+async def msg_bcast(m: Message, state: FSMContext):
+    await state.set_state(None)
+    conn = db()
+    rows = conn.execute("SELECT user_id FROM users WHERE banned=0").fetchall()
+    conn.close()
+    sent = 0
+    for r in rows:
+        try:
+            await bot.send_message(r["user_id"], m.text)
+            sent += 1
+        except Exception:
+            pass
+        await asyncio.sleep(0.05)
+    await m.answer(f"📣 Рассылка отправлена: {sent}/{len(rows)}")
+
+@dp.message(St.admin_post, F.text)
+async def msg_admin_post(m: Message, state: FSMContext):
+    await state.set_state(None)
+    msg = await bot.send_message(GROUP_ID, m.text)
+    await m.answer(f"✅ Опубликовано: {post_link(msg.message_id)}")
+
+# ============================ СТАРТ ============================
+async def main():
+    init_db()
+    log.info("=== Старт бота ===")
+    await bot.delete_webhook(drop_pending_updates=True)
+    scheduler.add_job(autopost_tick, "interval", hours=1)
+    scheduler.start()
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    try:
+        from aiogram.client.default import DefaultBotProperties
+        bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+    except ImportError:
+        bot = Bot(BOT_TOKEN, parse_mode="HTML")
+    asyncio.run(main())
